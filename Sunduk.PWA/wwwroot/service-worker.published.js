@@ -39,6 +39,16 @@ const offlineAssetsExclude = [
 // завершиться — тогда офлайн-кэша не появляется вообще.
 const installBatchSize = 16;
 
+// Файлы с отпечатком в имени (name.abc123defg.ext) неизменны — им годится HTTP-кэш.
+// Остальные (_framework/dotnet.js со списком сборок приложения, js/*.js, manifest)
+// nginx отдаёт с max-age на неделю: без ревалидации телефон неделю грузит старый
+// dotnet.js, а по нему — старые сборки, при том что index.html и SW уже новые.
+const fingerprinted = /\.[a-z0-9]{10}\.[a-z0-9]+$/;
+function cacheModeFor(url) {
+    const path = new URL(url, self.location.href).pathname;
+    return fingerprinted.test(path) ? 'default' : 'no-cache';
+}
+
 // Сколько ждём сеть при навигации, прежде чем отдать index.html из кэша.
 const navigationTimeoutMs = 3000;
 
@@ -49,15 +59,22 @@ async function onInstall(event) {
     self.skipWaiting();
 
     // Fetch and cache all matching items from the assets manifest
-    const assetsRequests = self.assetsManifest.assets
+    const allRequests = self.assetsManifest.assets
         .filter(asset => offlineAssetsInclude.some(pattern => pattern.test(asset.url)))
         .filter(asset => !offlineAssetsExclude.some(pattern => pattern.test(asset.url)))
-        .map(asset => new Request(asset.url, { integrity: asset.hash }));
+        .map(asset => new Request(asset.url, { integrity: asset.hash, cache: cacheModeFor(asset.url) }));
 
-    const total = assetsRequests.length;
+    const total = allRequests.length;
     const cache = await caches.open(cacheName);
+
+    // Кэш этой версии переживает прерванную установку (мобильный браузер убивает
+    // воркер в фоне, а скачивание идёт минуты). Уже лежащие в нём файлы не качаем
+    // заново — иначе каждая попытка начиналась бы с нуля и могла не завершиться никогда.
+    const alreadyCached = new Set((await cache.keys()).map(r => r.url));
+    const assetsRequests = allRequests.filter(r => !alreadyCached.has(r.url));
     const failed = [];
-    let done = 0;
+    let done = total - assetsRequests.length;
+    if (done > 0) console.info(`Service worker: в кэше уже ${done} из ${total}, докачиваю остальное`);
 
     for (let i = 0; i < assetsRequests.length; i += installBatchSize) {
         const batch = assetsRequests.slice(i, i + installBatchSize);
@@ -132,7 +149,7 @@ async function onFetch(event) {
     // из 242 запросов (1.0 с со включённым перехватом против 6.0 с без него).
     let networkResponse = null;
     try {
-        networkResponse = await fetch(event.request);
+        networkResponse = await fetch(event.request, { cache: cacheModeFor(event.request.url) });
     } catch (e) {
         console.info('Service worker: сеть недоступна, беру ассет из офлайн-кэша:', event.request.url, e);
     }
@@ -161,7 +178,11 @@ async function fetchWithTimeout(request, timeoutMs) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-        return await fetch(request, { signal: controller.signal });
+        // cache: 'no-cache' — всегда ревалидировать index.html на сервере (304, если не
+        // менялся). Иначе nginx без Cache-Control даёт браузеру право по эвристике
+        // (10% от возраста Last-Modified) часами отдавать старый index.html из
+        // HTTP-кэша, и телефон остаётся на старой сборке при свежем SW-кэше.
+        return await fetch(request, { signal: controller.signal, cache: 'no-cache' });
     } finally {
         clearTimeout(timer);
     }

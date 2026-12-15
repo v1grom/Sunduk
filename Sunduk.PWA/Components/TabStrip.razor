@@ -1,0 +1,68 @@
+@using MudBlazor.Extensions
+@inject IJSRuntime Js
+@* Полоса вкладок: одна строка с подчёркиванием активной. Прилипает под шапкой, прокручивается вбок,
+   активная вкладка сама выезжает в видимую область, у краёв затухание показывает, что вкладки есть дальше *@
+<MudSwipeArea OnSwipeEnd="OnSwipe" Style="touch-action: pan-y;">
+    <div class="tab-strip" @ref="_strip" role="tablist">
+        @for (var i = 0; i < Titles.Count; i++)
+        {
+            var index = i;
+            <button type="button" role="tab" aria-selected="@(index == ActiveIndex ? "true" : "false")"
+                    class="@($"tab-strip-item{(index == ActiveIndex ? " active" : "")}")"
+                    @onclick="() => Select(index)">@Titles[index]</button>
+        }
+    </div>
+    @Content(ActiveIndex)
+</MudSwipeArea>
+
+@code
+{
+    /// <summary> Заголовки вкладок. </summary>
+    [Parameter, EditorRequired] public IReadOnlyList<string> Titles { get; set; } = [];
+
+    /// <summary> Содержимое вкладки по её индексу. </summary>
+    [Parameter, EditorRequired] public RenderFragment<int> Content { get; set; } = default!;
+
+    [Parameter] public int ActiveIndex { get; set; }
+
+    [Parameter] public EventCallback<int> ActiveIndexChanged { get; set; }
+
+    private ElementReference _strip;
+    private int _revealedIndex = -1;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender || _revealedIndex != ActiveIndex)
+        {
+            _revealedIndex = ActiveIndex;
+            try
+            {
+                await Js.InvokeVoidAsync("sundukTabs.attach", _strip, ActiveIndex);
+            }
+            catch (JSException)
+            {
+                // Без прокрутки вкладки остаются рабочими
+            }
+        }
+    }
+
+    private async Task Select(int index)
+    {
+        if (index == ActiveIndex || index < 0 || index >= Titles.Count) return;
+        ActiveIndex = index;
+        await ActiveIndexChanged.InvokeAsync(index);
+    }
+
+    private Task OnSwipe(SwipeEventArgs args)
+    {
+        // MudSwipeArea реагирует и на мышь: без проверки выделение текста переключало бы вкладку.
+        if (args.TouchEventArgs.PointerType != "touch") return Task.CompletedTask;
+
+        return args.SwipeDirection switch
+        {
+            SwipeDirection.LeftToRight => Select(ActiveIndex - 1),
+            SwipeDirection.RightToLeft => Select(ActiveIndex + 1),
+            _ => Task.CompletedTask
+        };
+    }
+}
